@@ -1,0 +1,579 @@
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, query, updateDoc, deleteDoc, addDoc, getDocs } from 'firebase/firestore';
+import { 
+  Folder, X, Lock, Plus, FileText, 
+  Image as ImageIcon, Video, Music, File as FileIcon, 
+  PlusCircle, LayoutGrid, Eye,
+  CheckCircle2, AlertCircle, Monitor, ChevronLeft, ChevronRight, Edit3,
+  Home, Maximize2, Power,
+  Copy, Check, Trash2, Database, HardDrive, ShieldAlert, UploadCloud, FileSearch, Terminal, Cpu,
+  DatabaseZap, Share2, ShieldCheck, Box, PlayCircle, Headphones, FileCode
+} from 'lucide-react';
+
+// --- Firebase 설정 ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'sandbox-os-pro';
+
+// --- 유틸리티 및 맵핑 ---
+const ICON_MAP = {
+  image: ImageIcon,
+  video: Video,
+  music: Music,
+  text: FileText,
+  default: FileIcon
+};
+
+const COLORS = [
+  'border-blue-500/40', 'border-purple-500/40', 'border-emerald-500/40', 
+  'border-amber-500/40', 'border-rose-500/40', 'border-indigo-500/40',
+  'border-cyan-500/40', 'border-orange-500/40', 'border-teal-500/40', 'border-fuchsia-500/40'
+];
+
+const DEFAULT_BOXES = [
+  { emoji: "📄", name: "1. 문서", color: 'border-blue-500/40' },
+  { emoji: "🖼️", name: "2. 이미지", color: 'border-rose-500/40' },
+  { emoji: "🎵", name: "3. 음악", color: 'border-emerald-500/40' },
+  { emoji: "🎬", name: "4. 영상", color: 'border-purple-500/40' },
+  { emoji: "📊", name: "5. 분석 데이터", color: 'border-amber-500/40' },
+  { emoji: "📝", name: "6. 연구 로그", color: 'border-cyan-500/40' },
+  { emoji: "🧠", name: "7. AI 모델", color: 'border-orange-500/40' },
+  { emoji: "💾", name: "8. 시스템 백업", color: 'border-teal-500/40' },
+  { emoji: "🌐", name: "9. 외부 리소스", color: 'border-indigo-500/40' },
+  { emoji: "🔒", name: "10. 개인 보관함", color: 'border-fuchsia-500/40' }
+];
+
+const getFileConfig = (fileName) => {
+  const name = String(fileName);
+  const ext = name.split('.').pop().toLowerCase();
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(ext)) return { type: 'image', color: 'text-rose-400', bg: 'bg-rose-400/10', label: '이미지 뷰어' };
+  if (['mp4', 'mov', 'webm'].includes(ext)) return { type: 'video', color: 'text-purple-400', bg: 'bg-purple-400/10', label: '비디오 플레이어' };
+  if (['mp3', 'wav', 'ogg', 'm4a'].includes(ext)) return { type: 'music', color: 'text-emerald-400', bg: 'bg-emerald-400/10', label: '오디오 엔진' };
+  if (['pdf', 'doc', 'docx', 'txt', 'js', 'html', 'css', 'json', 'md', 'py', 'ts'].includes(ext)) return { type: 'text', color: 'text-blue-400', bg: 'bg-blue-400/10', label: '텍스트 엔진' };
+  return { type: 'default', color: 'text-slate-400', bg: 'bg-slate-400/10', label: '데이터 분석기' };
+};
+
+const extractVisual = (name) => {
+  const emojiRegex = /(\p{Emoji_Presentation}|\p{Emoji}\uFE0F)/u;
+  const match = name.match(emojiRegex);
+  return {
+    emoji: match ? match[0] : "📁",
+    cleanName: name.replace(emojiRegex, '').trim()
+  };
+};
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('login');
+  const [buckets, setBuckets] = useState([]);
+  const [pathStack, setPathStack] = useState([{ id: null, name: '메인 대시보드' }]);
+  const [forwardStack, setForwardStack] = useState([]); 
+  const [openedFile, setOpenedFile] = useState(null);
+  const [editingId, setEditingId] = useState(null);
+  const [tempName, setTempName] = useState('');
+  const [deleteConfirmId, setDeleteConfirmId] = useState(null);
+  const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [localRoot, setLocalRoot] = useState(null); 
+  const [isDragging, setIsDragging] = useState(false);
+  const [dragTargetBox, setDragTargetBox] = useState(null);
+  const [isInitialized, setIsInitialized] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState(false);
+
+  // --- 확장/축소(Resize) 관련 상태 ---
+  const [dims, setDims] = useState({ width: 1000, height: 800, x: 50, y: 50 });
+  const [resizing, setResizing] = useState(null);
+
+  // --- 데이터 연산 로직 (ReferenceError 방지를 위해 상단 배치) ---
+  const scale = useMemo(() => {
+    const s = dims.width / 1000;
+    return Math.max(0.6, Math.min(2.5, s));
+  }, [dims.width]);
+
+  const currentFolder = pathStack[pathStack.length - 1] || { id: null, name: '메인 대시보드' };
+
+  const currentLevelBuckets = useMemo(() => {
+    return buckets
+      .filter(b => b.parentId === currentFolder.id)
+      .sort((a, b) => {
+        const aNum = parseInt(a.name.match(/(\d+)\./)?.[1] || 0, 10);
+        const bNum = parseInt(b.name.match(/(\d+)\./)?.[1] || 0, 10);
+        return aNum - bNum;
+      });
+  }, [buckets, currentFolder.id]);
+
+  const currentBucketData = useMemo(() => {
+    return buckets.find(b => b.id === currentFolder.id);
+  }, [buckets, currentFolder.id]);
+
+  const currentLevelFiles = useMemo(() => {
+    return (currentBucketData?.files || []).sort((a, b) => b.timestamp - a.timestamp);
+  }, [currentBucketData]);
+
+  // --- Effects ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) { console.error("인증 실패"); }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const q = collection(db, 'artifacts', appId, 'public', 'data', 'buckets');
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      setBuckets(data);
+      if (snapshot.empty && !isInitialized) {
+        setIsInitialized(true);
+        setIsSaving(true);
+        const initializeDefault = async () => {
+          try {
+            for (const box of DEFAULT_BOXES) {
+              await addDoc(q, {
+                name: `${box.emoji} ${box.name}`,
+                color: box.color,
+                files: [],
+                parentId: null,
+                owner: user.uid,
+                createdAt: Date.now()
+              });
+            }
+          } catch (err) { console.error("초기화 실패"); } finally { setIsSaving(false); }
+        };
+        initializeDefault();
+      }
+    }, (err) => console.error("Firestore Error:", err));
+    return () => unsubscribe();
+  }, [user, isInitialized]);
+
+  useEffect(() => {
+    if (!resizing) return;
+    const handleMouseMove = (e) => {
+      setDims(prev => {
+        let { width, height, x, y } = prev;
+        const minW = 600;
+        const minH = 500;
+        if (resizing.includes('e')) width = Math.max(minW, e.clientX - x);
+        if (resizing.includes('s')) height = Math.max(minH, e.clientY - y);
+        if (resizing.includes('w')) {
+          const deltaX = x - e.clientX;
+          if (width + deltaX > minW) { width += deltaX; x = e.clientX; }
+        }
+        if (resizing.includes('n')) {
+          const deltaY = y - e.clientY;
+          if (height + deltaY > minH) { height += deltaY; y = e.clientY; }
+        }
+        return { width, height, x, y };
+      });
+    };
+    const handleMouseUp = () => setResizing(null);
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [resizing]);
+
+  // --- Handlers ---
+  const handleSystemStart = async () => {
+    try {
+      if ('showDirectoryPicker' in window) {
+        const directoryHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+        setLocalRoot({ name: directoryHandle.name, handle: directoryHandle, isVirtual: false });
+        setView('dashboard');
+      } else { throw new Error(); }
+    } catch {
+      setLocalRoot({ name: '가상 클라우드 저장소', handle: null, isVirtual: true });
+      setView('dashboard');
+    }
+  };
+
+  const saveToCloud = async (actionPromise) => {
+    setIsSaving(true);
+    try { await actionPromise; } finally { setTimeout(() => setIsSaving(false), 600); }
+  };
+
+  const createNewFileBox = async (e) => {
+    if (e) e.stopPropagation();
+    if (!user) return;
+    const siblings = buckets.filter(b => b.parentId === currentFolder.id);
+    let nextNum = 1;
+    if (siblings.length > 0) {
+      const nums = siblings.map(b => {
+        const match = b.name.match(/(\d+)\./);
+        return match ? parseInt(match[1], 10) : 0;
+      });
+      nextNum = Math.max(...nums) + 1;
+    }
+    const newFileBox = {
+      name: `📁 ${nextNum}. 파일박스`,
+      color: COLORS[buckets.length % COLORS.length],
+      files: [],
+      parentId: currentFolder.id,
+      owner: user.uid,
+      createdAt: Date.now()
+    };
+    await saveToCloud(addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'buckets'), newFileBox));
+  };
+
+  const handleGlobalFileDrop = async (e) => {
+    e.preventDefault();
+    setIsDragging(false);
+    setDragTargetBox(null);
+    const targetId = dragTargetBox || currentFolder.id;
+    if (!targetId || !user) return;
+    const droppedFiles = Array.from(e.dataTransfer.files);
+    if (droppedFiles.length === 0) return;
+    setIsSaving(true);
+    try {
+      const newFileObjects = await Promise.all(droppedFiles.map(async (f) => {
+        const reader = new FileReader();
+        const data = await new Promise((res) => {
+          reader.onload = (ev) => res(ev.target.result);
+          if (f.type.startsWith('text/') || f.name.match(/\.(txt|js|json|md|html|css|py|ts)$/i)) reader.readAsText(f);
+          else reader.readAsDataURL(f);
+        });
+        return {
+          id: crypto.randomUUID(),
+          name: f.name,
+          size: f.size > 1024 * 1024 ? (f.size / (1024 * 1024)).toFixed(1) + ' MB' : (f.size / 1024).toFixed(1) + ' KB',
+          type: f.type || 'application/octet-stream',
+          content: data,
+          timestamp: Date.now()
+        };
+      }));
+      const bucketDoc = doc(db, 'artifacts', appId, 'public', 'data', 'buckets', targetId);
+      const targetBucket = buckets.find(b => b.id === targetId);
+      if (targetBucket) {
+        await updateDoc(bucketDoc, { files: [...(targetBucket.files || []), ...newFileObjects] });
+      }
+    } catch (err) { console.error("파일 처리 실패"); } finally { setIsSaving(false); }
+  };
+
+  const navigateTo = (bucket) => { if (editingId) return; setPathStack(prev => [...prev, { id: bucket.id, name: String(bucket.name) }]); setForwardStack([]); };
+  const navigateBack = () => { if (pathStack.length > 1) { const last = pathStack[pathStack.length - 1]; setForwardStack(prev => [last, ...prev]); setPathStack(prev => prev.slice(0, -1)); } };
+  const navigateForward = () => { if (forwardStack.length > 0) { const next = forwardStack[0]; setPathStack(prev => [...prev, next]); setForwardStack(prev => prev.slice(1)); } };
+  const jumpToBreadcrumb = (index) => { if (index === pathStack.length - 1) return; const itemsToMove = pathStack.slice(index + 1); setForwardStack(prev => [...itemsToMove, ...prev]); setPathStack(pathStack.slice(0, index + 1)); };
+
+  const handleSaveName = async (id) => {
+    if (!tempName.trim()) { setEditingId(null); return; }
+    await saveToCloud(updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'buckets', id), { name: tempName }));
+    setEditingId(null);
+  };
+
+  const handleCopyToClipboard = (text) => {
+    const textArea = document.createElement("textarea");
+    textArea.value = text;
+    document.body.appendChild(textArea);
+    textArea.select();
+    try {
+      document.execCommand('copy');
+      setCopyFeedback(true);
+      setTimeout(() => setCopyFeedback(false), 2000);
+    } catch (err) {
+      console.error('복사 실패');
+    }
+    document.body.removeChild(textArea);
+  };
+
+  // --- Views ---
+  if (view === 'login') {
+    return (
+      <div className="w-screen h-screen bg-[#020617] flex items-center justify-center font-sans overflow-hidden">
+        <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_50%,rgba(59,130,246,0.2),transparent)] pointer-events-none animate-pulse" />
+        <div className="relative group w-full max-w-5xl px-6 flex flex-col items-center">
+          <div onClick={handleSystemStart} className="cursor-pointer relative overflow-hidden bg-white/[0.02] backdrop-blur-3xl border border-white/5 rounded-[5rem] p-24 shadow-[0_80px_150px_rgba(0,0,0,0.7)] flex flex-col items-center transition-all duration-1000 hover:scale-[1.05] hover:bg-white/[0.04] hover:border-blue-500/50 hover:shadow-blue-500/30 group">
+            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[40rem] h-[40rem] bg-blue-600/10 rounded-full blur-[150px] opacity-0 group-hover:opacity-100 transition-opacity duration-1000" />
+            <div className="relative z-10 flex flex-col items-center">
+              <h1 className="text-white text-[15rem] font-black italic tracking-tighter uppercase leading-none drop-shadow-[0_20px_50px_rgba(0,0,0,0.8)] group-hover:text-blue-400 transition-all duration-700 select-none">파일</h1>
+              <div className="mt-8 flex flex-col items-center gap-6">
+                <div className="inline-flex items-center gap-6 px-12 py-4 bg-blue-600/10 border border-blue-500/20 rounded-full">
+                  <span className="w-3 h-3 bg-blue-500 rounded-full animate-ping" />
+                  <p className="text-blue-400 text-sm font-black uppercase tracking-[0.5em]">Sandbox OS Pro 기동 대기</p>
+                </div>
+                <div className="flex items-center gap-4 text-slate-500 group-hover:text-white transition-colors">
+                  <HardDrive size={32} />
+                  <span className="text-2xl font-black uppercase tracking-widest">저장소 동기화 및 시작</span>
+                </div>
+              </div>
+            </div>
+            <div className="absolute bottom-12 w-1/2 h-px bg-gradient-to-r from-transparent via-blue-500/30 to-transparent" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative w-screen h-screen bg-[#020617] overflow-hidden font-sans select-none text-slate-200">
+      <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_50%,rgba(59,130,246,0.12),transparent)] pointer-events-none" />
+
+      {isSaving && (
+        <div className="fixed top-6 right-6 z-[2000] bg-blue-600/90 backdrop-blur-md text-white text-[9px] font-black uppercase tracking-widest px-6 py-2.5 rounded-full flex items-center gap-3 shadow-2xl border border-blue-400/30">
+          <Database size={12} className="animate-pulse" /> 데이터 처리 중...
+        </div>
+      )}
+
+      {/* 메인 대시보드 컨테이너 */}
+      <div 
+        style={{ width: dims.width, height: dims.height, transform: `translate(${dims.x}px, ${dims.y}px)` }} 
+        className="fixed top-0 left-0 bg-[#070e24]/95 backdrop-blur-3xl border border-blue-500/20 rounded-[3.5rem] shadow-[0_40px_100px_rgba(0,0,0,0.9)] flex flex-col overflow-hidden transition-shadow" 
+        onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }} 
+        onDragLeave={() => { setIsDragging(false); setDragTargetBox(null); }} 
+        onDrop={handleGlobalFileDrop}
+      >
+        {/* 리사이즈 핸들 */}
+        <div className="absolute inset-0 pointer-events-none overflow-hidden rounded-[3.5rem]">
+          <div onMouseDown={() => setResizing('n')} className="absolute top-0 left-10 right-10 h-2 cursor-ns-resize pointer-events-auto z-[200]" />
+          <div onMouseDown={() => setResizing('s')} className="absolute bottom-0 left-10 right-10 h-2 cursor-ns-resize pointer-events-auto z-[200]" />
+          <div onMouseDown={() => setResizing('w')} className="absolute top-10 bottom-10 left-0 w-2 cursor-ew-resize pointer-events-auto z-[200]" />
+          <div onMouseDown={() => setResizing('e')} className="absolute top-10 bottom-10 right-0 w-2 cursor-ew-resize pointer-events-auto z-[200]" />
+          <div onMouseDown={() => setResizing('nw')} className="absolute top-0 left-0 w-10 h-10 cursor-nwse-resize pointer-events-auto z-[200]" />
+          <div onMouseDown={() => setResizing('ne')} className="absolute top-0 right-0 w-10 h-10 cursor-nesw-resize pointer-events-auto z-[200]" />
+          <div onMouseDown={() => setResizing('sw')} className="absolute bottom-0 left-0 w-10 h-10 cursor-nesw-resize pointer-events-auto z-[200]" />
+          <div onMouseDown={() => setResizing('se')} className="absolute bottom-0 right-0 w-10 h-10 cursor-nwse-resize pointer-events-auto z-[200]" />
+        </div>
+
+        <div className="flex-1 flex flex-col p-10 overflow-hidden relative z-10">
+          <div className="flex justify-between items-center mb-8 shrink-0 flex-wrap gap-4">
+            <div className="flex items-center gap-4 flex-wrap">
+              <button onClick={() => setShowExitConfirm(true)} className="flex items-center gap-2 px-5 py-2.5 bg-rose-600/10 border border-rose-500/30 rounded-2xl text-[10px] font-black uppercase text-rose-500 hover:bg-rose-600 hover:text-white transition-all">
+                <Power size={14} />종료
+              </button>
+              <div className="flex items-center gap-2 bg-white/5 p-1 rounded-2xl border border-white/10">
+                <button onClick={navigateBack} disabled={pathStack.length <= 1} className={`h-11 px-5 rounded-xl flex items-center gap-2 transition-all ${pathStack.length <= 1 ? 'opacity-10 cursor-not-allowed' : 'bg-white/5 hover:bg-blue-600 text-white shadow-xl'}`}>
+                  <ChevronLeft size={18} /> <span className="text-[10px] font-black uppercase">뒤로</span>
+                </button>
+                <button onClick={navigateForward} disabled={forwardStack.length === 0} className={`h-11 px-5 rounded-xl flex items-center gap-2 transition-all ${forwardStack.length === 0 ? 'opacity-10 cursor-not-allowed' : 'bg-white/5 hover:bg-blue-600 text-white shadow-xl'}`}>
+                  <span className="text-[10px] font-black uppercase">앞으로</span> <ChevronRight size={18} />
+                </button>
+              </div>
+              <button onClick={createNewFileBox} className="h-11 px-6 bg-blue-600/20 border border-blue-500/30 rounded-2xl flex items-center gap-3 text-blue-400 hover:bg-blue-600 hover:text-white transition-all shadow-md active:scale-95">
+                <Plus size={18} /> <span className="text-[10px] font-black uppercase">새 파일박스</span>
+              </button>
+              <div className="ml-4">
+                <h2 className="text-2xl font-black text-white uppercase italic tracking-tighter truncate max-w-[250px] drop-shadow-md">{currentFolder.name}</h2>
+              </div>
+            </div>
+            <button onClick={() => setDims({ width: 1000, height: 800, x: 50, y: 50 })} className="p-3 bg-white/5 border border-white/10 rounded-2xl text-slate-400 hover:text-white transition-all hover:bg-white/10"><Maximize2 size={18} /></button>
+          </div>
+
+          <div className="flex items-center gap-3 mb-8 px-6 py-4 bg-white/[0.03] border border-white/5 rounded-3xl shrink-0 overflow-x-auto no-scrollbar shadow-inner">
+            <Home className="text-blue-500 shrink-0" size={14} />
+            {pathStack.map((step, idx) => (
+              <React.Fragment key={idx}>
+                {idx > 0 && <span className="text-slate-700 text-[10px] font-black">/</span>}
+                <button onClick={() => jumpToBreadcrumb(idx)} className={`text-[10px] font-black uppercase tracking-widest transition-all ${idx === pathStack.length - 1 ? 'text-blue-400' : 'text-slate-600 hover:text-blue-300'}`}>{step.name}</button>
+              </React.Fragment>
+            ))}
+          </div>
+
+          <div className="flex-1 overflow-y-auto pr-3 custom-scrollbar">
+            {/* 파일박스 리스트 */}
+            <div 
+              className="grid gap-6 pb-12"
+              style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${200 * scale}px, 1fr))` }}
+            >
+              {currentLevelBuckets.map(bucket => {
+                const { emoji, cleanName } = extractVisual(bucket.name);
+                return (
+                  <div 
+                    key={bucket.id} 
+                    onClick={() => navigateTo(bucket)} 
+                    onDragOver={(e) => { e.preventDefault(); setDragTargetBox(bucket.id); }} 
+                    onDragLeave={() => setDragTargetBox(null)} 
+                    className={`relative aspect-square cursor-pointer transition-all duration-500 bg-white/[0.02] border-2 rounded-[2.5rem] flex flex-col items-center group ${dragTargetBox === bucket.id ? 'border-blue-500 bg-blue-500/10 scale-105' : bucket.color} hover:bg-blue-600/10 hover:scale-[1.04] shadow-2xl overflow-hidden`}
+                  >
+                    <div className="w-full pt-8 flex flex-col items-center relative" style={{ height: 128 * scale }}>
+                      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-20 group-hover:opacity-40 transition-opacity">
+                         <Folder size={64 * scale} className={dragTargetBox === bucket.id ? 'text-blue-400' : 'text-blue-500'} />
+                      </div>
+                      <span className="z-10 drop-shadow-2xl group-hover:scale-110 transition-transform duration-500 select-none" style={{ fontSize: 48 * scale }}>
+                        {emoji}
+                      </span>
+                    </div>
+                    <div className="absolute top-5 left-5 right-5 flex justify-between opacity-0 group-hover:opacity-100 transition-all duration-300 transform translate-y-2 group-hover:translate-y-0 z-20">
+                      <button onClick={e => { e.stopPropagation(); setDeleteConfirmId(bucket.id); }} className="h-7 px-4 bg-rose-600/90 rounded-xl text-white text-[9px] font-black uppercase hover:bg-rose-500">삭제</button>
+                      <button onClick={e => { e.stopPropagation(); setEditingId(bucket.id); setTempName(bucket.name); }} className="p-2 bg-white/10 rounded-xl text-white hover:bg-emerald-600"><Edit3 size={14} /></button>
+                    </div>
+                    <div className="w-full px-5 text-center relative z-10 flex flex-col items-center justify-center flex-1 pb-4">
+                      {editingId === bucket.id ? (
+                        <textarea autoFocus className="bg-blue-950/80 text-white font-black text-center w-full border-2 border-blue-500 outline-none rounded-xl p-2 resize-none h-20 custom-scrollbar scrollbar-hide" style={{ fontSize: 11 * scale }} value={tempName} onChange={(e) => setTempName(e.target.value)} onBlur={() => handleSaveName(bucket.id)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); handleSaveName(bucket.id); } }} onClick={e => e.stopPropagation()} />
+                      ) : (
+                        <p className="text-white font-black uppercase break-all line-clamp-3 mb-1 tracking-tight px-1" style={{ fontSize: 12 * scale }}>{cleanName}</p>
+                      )}
+                      <span className="font-black uppercase tracking-widest drop-shadow-[0_0_8px_rgba(96,165,250,0.5)] mt-1 text-blue-400" style={{ fontSize: 10 * scale }}>
+                        {(bucket.files || []).length} 저장된 유닛
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+              <button onClick={createNewFileBox} className="aspect-square border-2 border-dashed border-white/5 rounded-[2.5rem] flex flex-col items-center justify-center gap-4 text-slate-800 hover:text-blue-500 hover:bg-blue-600/5 hover:border-blue-500/40 transition-all group">
+                <PlusCircle size={40 * scale} className="group-hover:rotate-90 transition-transform duration-700" />
+                <span className="font-black uppercase tracking-widest opacity-30 group-hover:opacity-100" style={{ fontSize: 10 * scale }}>파일박스 확장</span>
+              </button>
+            </div>
+
+            {/* 저장된 데이터 유닛 리스트 */}
+            {currentFolder.id && (
+              <div className="mt-16 border-t border-white/5 pt-16">
+                <div className="flex items-center justify-between mb-10">
+                  <div className="flex items-center gap-4">
+                    <div className="w-10 h-10 bg-blue-600/20 rounded-xl flex items-center justify-center text-blue-400 shadow-inner"><FileSearch size={20} /></div>
+                    <div><h3 className="text-[12px] font-black uppercase text-blue-400 tracking-[0.2em] italic">저장된 데이터 유닛</h3></div>
+                  </div>
+                </div>
+                <div 
+                  className="grid gap-6 pb-32"
+                  style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${160 * scale}px, 1fr))` }}
+                >
+                  {currentLevelFiles.map(file => {
+                    const cfg = getFileConfig(file.name);
+                    const IconComp = ICON_MAP[cfg.type] || ICON_MAP.default;
+                    return (
+                      <div key={file.id} onDoubleClick={() => setOpenedFile(file)} className="group bg-white/[0.01] border border-white/5 rounded-[2rem] p-6 flex flex-col items-center cursor-pointer transition-all hover:scale-105 hover:bg-blue-600/10 hover:border-blue-500/30 hover:shadow-2xl relative">
+                        <div 
+                          className={`rounded-2xl ${cfg.bg} ${cfg.color} flex items-center justify-center mb-5 shadow-inner group-hover:scale-110 transition-all overflow-hidden`}
+                          style={{ width: 56 * scale, height: 56 * scale }}
+                        >
+                          {cfg.type === 'image' && file.content ? <img src={file.content} className="w-full h-full object-cover" alt="Preview" /> : <IconComp size={28 * scale} />}
+                        </div>
+                        <p className="font-black text-slate-300 break-all w-full text-center uppercase mb-1 tracking-tight" style={{ fontSize: 11 * scale }}>{file.name}</p>
+                        <p className="font-black uppercase tracking-widest text-blue-400" style={{ fontSize: 9 * scale }}>{file.size}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* 파일 실행 엔진 (모달) */}
+      {openedFile && (() => {
+        const cfg = getFileConfig(openedFile.name);
+        const FilePreviewIcon = ICON_MAP[cfg.type] || ICON_MAP.default;
+
+        return (
+          <div className="fixed inset-0 z-[1000] flex items-center justify-center p-10">
+            <div className="absolute inset-0 bg-[#020617]/98 backdrop-blur-3xl animate-in fade-in duration-300" onClick={() => setOpenedFile(null)} />
+            <div className="relative w-full max-w-5xl bg-[#070e24] border border-blue-500/20 rounded-[4rem] p-12 flex flex-col shadow-[0_0_120px_rgba(59,130,246,0.2)] max-h-[90vh] overflow-hidden animate-in zoom-in duration-300">
+              <div className="flex items-center justify-between mb-8 shrink-0">
+                <div className="flex items-center gap-6">
+                   <div className={`w-16 h-16 rounded-2xl ${cfg.bg} ${cfg.color} flex items-center justify-center shadow-inner overflow-hidden`}>
+                      {cfg.type === 'image' && openedFile.content ? (
+                        <img src={openedFile.content} className="w-full h-full object-cover" alt="Icon" />
+                      ) : (
+                        <FilePreviewIcon size={32} />
+                      )}
+                   </div>
+                   <div>
+                      <div className="flex items-center gap-3">
+                        <span className={`px-3 py-1 rounded-full text-[8px] font-black uppercase tracking-widest ${cfg.bg} ${cfg.color} border border-white/5`}>{cfg.label}</span>
+                        <h4 className="text-2xl font-black text-white uppercase tracking-tighter italic break-all max-w-md">{openedFile.name}</h4>
+                      </div>
+                      <p className="text-[10px] text-blue-500 font-bold uppercase tracking-widest mt-1">{openedFile.type} — {openedFile.size}</p>
+                   </div>
+                </div>
+                <button onClick={() => setOpenedFile(null)} className="p-4 bg-white/5 hover:bg-rose-500/20 rounded-2xl text-slate-500 hover:text-rose-500 transition-all"><X size={24} /></button>
+              </div>
+              
+              <div className="flex-1 flex flex-col overflow-hidden bg-black/40 border border-white/5 rounded-[2.5rem] shadow-inner relative">
+                <div className="px-6 py-4 border-b border-white/5 flex items-center justify-between bg-white/[0.02]">
+                  <div className="flex items-center gap-3">
+                    <Terminal size={14} className="text-blue-500" />
+                    <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">시스템 프로세스 가동 중</span>
+                  </div>
+                  {/* 소스 코드 복사 버튼 */}
+                  {cfg.type === 'text' && typeof openedFile.content === 'string' && (
+                    <button 
+                      onClick={() => handleCopyToClipboard(openedFile.content)}
+                      className={`flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-black uppercase transition-all ${copyFeedback ? 'bg-emerald-500 text-white shadow-[0_0_15px_rgba(16,185,129,0.4)]' : 'bg-white/5 text-slate-400 hover:bg-blue-600 hover:text-white shadow-xl active:scale-95'}`}
+                    >
+                      {copyFeedback ? <Check size={14} /> : <Copy size={14} />}
+                      {copyFeedback ? '복사됨' : '코드 복사'}
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex-1 overflow-auto p-8 custom-scrollbar flex items-center justify-center">
+                   {/* 파일 형식별 렌더링 엔진 */}
+                   {cfg.type === 'image' && openedFile.content ? (
+                      <img src={openedFile.content} className="max-w-full max-h-full rounded-xl shadow-2xl object-contain animate-in fade-in zoom-in duration-500" alt="Full Preview" />
+                   ) : cfg.type === 'video' && openedFile.content ? (
+                      <video controls autoPlay className="max-w-full max-h-full rounded-xl shadow-2xl border border-white/10" src={openedFile.content}>
+                        지원되지 않는 브라우저입니다.
+                      </video>
+                   ) : cfg.type === 'music' && openedFile.content ? (
+                      <div className="flex flex-col items-center gap-8 p-12 bg-white/[0.03] rounded-[3rem] border border-white/10 shadow-2xl animate-pulse">
+                        <div className="w-48 h-48 bg-emerald-500/20 rounded-full flex items-center justify-center text-emerald-400 shadow-inner">
+                          <Headphones size={80} />
+                        </div>
+                        <audio controls autoPlay className="w-80 h-12" src={openedFile.content} />
+                        <div className="text-center">
+                          <p className="text-emerald-400 font-black text-sm uppercase tracking-[0.3em]">오디오 스트리밍 활성화</p>
+                          <p className="text-slate-500 text-[10px] mt-2 uppercase">Neural Audio Engine V1.0</p>
+                        </div>
+                      </div>
+                   ) : cfg.type === 'text' && typeof openedFile.content === 'string' ? (
+                      <div className="w-full h-full bg-[#030712] p-8 rounded-2xl border border-white/5 shadow-inner">
+                        <pre className="text-blue-300 font-mono text-sm leading-relaxed whitespace-pre-wrap select-text selection:bg-blue-600/30">
+                          {openedFile.content}
+                        </pre>
+                      </div>
+                   ) : (
+                      <div className="flex flex-col items-center gap-6 opacity-40">
+                         <div className="w-24 h-24 bg-white/5 rounded-3xl flex items-center justify-center">
+                            <FileSearch size={48} className="text-slate-500" />
+                         </div>
+                         <div className="text-center">
+                            <p className="text-[11px] font-black uppercase tracking-[0.2em]">바이너리 데이터 식별됨</p>
+                            <p className="text-[9px] uppercase mt-1">시스템에서 직접 읽을 수 없는 형식입니다.</p>
+                         </div>
+                      </div>
+                   )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {showExitConfirm && (
+        <div className="fixed inset-0 z-[2000] bg-black/95 backdrop-blur-2xl flex items-center justify-center">
+          <div className="bg-[#070e24] border border-rose-500/30 p-12 rounded-[4rem] text-center max-w-sm shadow-2xl">
+            <Power className="text-rose-500 mx-auto mb-10 animate-pulse" size={64} />
+            <h3 className="text-2xl font-black text-white mb-12 uppercase italic tracking-tighter">로그아웃 하시겠습니까?</h3>
+            <div className="flex gap-5"><button onClick={() => setShowExitConfirm(false)} className="flex-1 py-5 bg-white/5 rounded-2xl text-[11px] font-black text-slate-500 uppercase tracking-widest hover:bg-white/10 transition-all">취소</button><button onClick={() => { setShowExitConfirm(false); setView('login'); }} className="flex-1 py-5 bg-rose-600 text-white rounded-2xl text-[11px] font-black uppercase shadow-xl active:scale-95">종료</button></div>
+          </div>
+        </div>
+      )}
+
+      <style dangerouslySetInnerHTML={{ __html: `
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: rgba(59,130,246,0.1); border-radius:10px; }
+        .custom-scrollbar:hover::-webkit-scrollbar-thumb { background: rgba(59,130,246,0.3); }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+        .line-clamp-3 { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+      ` }} />
+    </div>
+  );
+}
